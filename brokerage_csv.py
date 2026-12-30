@@ -80,6 +80,19 @@ def _is_cash(symbol, description):
     return any(word in text for word in CASH_WORDS)
 
 
+def _is_total(cells):
+    return any(c.lower().startswith(("total", "account total", "grand total")) for c in cells if c)
+
+
+def rows_to_csv(headers, rows):
+    """The header plus just these rows, as CSV text, so the AI sees only the lines that need help."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return out.getvalue()
+
+
 def trim(shares, value_only, values, limit=MAX_POSITIONS):
     if len(shares) + len(value_only) <= limit:
         return shares, value_only, None
@@ -108,6 +121,8 @@ def parse(data):
     values = {}
     cash = 0.0
     skipped = []
+    names = {}
+    unclear = []  # rows this reader can't place: {"label", "symbol", "description", "quantity", "value", "row", "reason"}
     source = "activity report" if code_i is not None and qty_i is not None else "positions export"
 
     for row in rows[header_index + 1:]:
@@ -122,6 +137,15 @@ def parse(data):
         qty = _money(row[qty_i]) if qty_i is not None and qty_i < len(row) else None
         val = _money(row[val_i]) if val_i is not None and val_i < len(row) else None
 
+        def set_aside(reason):
+            unclear.append({"label": description or symbol or "Unnamed row", "symbol": symbol, "description": description,
+                            "quantity": qty, "value": val, "row": row, "reason": reason})
+
+        # a row with a name but no ticker is usually a plan-only fund, so it must not be counted as cash
+        if not symbol and source == "positions export" and not _is_cash(symbol, description):
+            if (qty or val) and not _is_total([_clean(c) for c in row]):
+                set_aside("No ticker in the file")
+            continue
         if _is_cash(symbol, description) or (not symbol and val):
             if val:
                 cash += val
@@ -134,6 +158,7 @@ def parse(data):
             continue
         if not TICKER_RE.match(symbol):
             skipped.append(symbol or description)
+            set_aside("Not a ticker this reader recognizes")
             continue
 
         if source == "activity report":
@@ -146,6 +171,10 @@ def parse(data):
                 shares[symbol] = shares.get(symbol, 0.0) - qty
             continue
 
+        if description:
+            names.setdefault(symbol, description)
+        if not qty and not val:
+            set_aside("No share count or dollar value in the file")
         if qty:
             shares[symbol] = shares.get(symbol, 0.0) + qty
             if val:
@@ -160,7 +189,9 @@ def parse(data):
     if not shares and not value_only:
         raise ValueError("The file was read, but no stock or fund positions were found in it.")
 
+    before_trim = [*shares, *value_only]
     shares, value_only, trim_note = trim(shares, value_only, values)
+    trimmed = [t for t in before_trim if t not in shares and t not in value_only]
     if trim_note:
         notes.append(trim_note)
     if skipped:
@@ -170,4 +201,5 @@ def parse(data):
     if value_only:
         notes.append(f"{', '.join(value_only)}: the file had dollar values but no share counts, so shares were worked out from today's price.")
 
-    return {"shares": shares, "value_only": value_only, "cash": round(max(cash, 0.0), 2), "notes": notes, "source": source, "skipped": skipped}
+    return {"shares": shares, "value_only": value_only, "cash": round(max(cash, 0.0), 2), "notes": notes, "source": source, "skipped": skipped,
+            "names": names, "unclear": unclear, "headers": rows[header_index], "trimmed": trimmed}
