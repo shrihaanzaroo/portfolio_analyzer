@@ -13,7 +13,7 @@ streamlit run portfolio_analyzer_simple.py
 
 ## Reading brokerage files with an open AI model
 
-The CSV upload first uses a built-in reader. If that reader can't match every line, the app asks an open-weight LLM to read the file. This helps with 401(k) and 529 trust funds that have no ticker, money-market cash, broker marks like `NFLX@`, and other unusual layouts. You can also tick **Use AI to read this file** to always use the LLM. Funds with no ticker are analyzed as a similar public fund (for example, a US bond index trust as BND). Their dollar value is estimated from the units in the file and the AI's best guess of the price per unit, and you can adjust the shares in the table afterwards.
+The CSV upload first uses a built-in reader. Everything it recognizes is kept. Only the rows it can't place are sent to an open-weight LLM (or the whole file, if the layout can't be read at all), and an AI answer is used only when its name and numbers match one of those rows. This helps with 401(k) and 529 trust funds that have no ticker, money-market cash, broker marks like `NFLX@`, and other unusual layouts. Untick **Use AI to help with unclear rows** to leave them for you to review instead. After an upload, **Where each row ended up** lists what imported directly, what used a stand-in and what needs review. Funds with no ticker are analyzed as a similar public fund (for example, a US bond index trust as BND). Their dollar value is estimated from the units in the file and the AI's best guess of the price per unit, and you can adjust the shares in the table afterwards.
 
 Any OpenAI-compatible endpoint works. Settings come from Streamlit secrets or environment variables:
 
@@ -36,4 +36,4 @@ LLM_BASE_URL = "http://localhost:11434/v1"
 LLM_MODEL = "qwen2.5:14b"
 ```
 
-When the AI is hosted, the file's contents are sent to that service. With Ollama, nothing leaves your machine.
+When the AI is hosted, the unclear rows (or the whole file, if its layout can't be read) are sent to that service. With Ollama, nothing leaves your machine.

@@ -225,6 +225,7 @@ def parse(data):
     shares, values, estimated_funds = {}, {}, []
     cash = 0.0
     skipped, unverified, row_notes = [], [], []
+    rows = []  # what happened to each line, so it can be matched back to the file
 
     for p in positions:
         if not isinstance(p, dict):
@@ -232,10 +233,15 @@ def parse(data):
         kind = str(p.get("kind") or "").strip().lower()
         label = str(p.get("raw_symbol") or p.get("description") or "?").strip()
         qty, val = _num(p.get("quantity")), _num(p.get("market_value"))
+        row = {"symbol": str(p.get("raw_symbol") or "").strip(), "description": str(p.get("description") or "").strip(),
+               "quantity": qty, "value": val, "outcome": "review", "ticker": None, "fund": None, "reason": "The AI couldn't identify it"}
+        rows.append(row)
         if not _in_file(qty, numbers) or not _in_file(val, numbers):
             unverified.append(label)
+            row["reason"] = "The AI's numbers don't match the file"
             continue
         if kind == "cash":
+            row["outcome"] = "cash"
             cash += val if val is not None else (qty or 0.0)
             continue
 
@@ -249,6 +255,7 @@ def parse(data):
                     "value": val if (val or 0) > 0 else None,
                     "unit_price": unit_price if unit_price and MIN_UNIT_PRICE <= unit_price <= MAX_UNIT_PRICE else None,
                 })
+                row.update(outcome="stand-in", ticker=proxy, fund=estimated_funds[-1])
             else:
                 skipped.append(label)
             continue
@@ -256,6 +263,8 @@ def parse(data):
             skipped.append(label)
             continue
 
+        if (qty or 0) > 0 or (not qty and (val or 0) > 0):
+            row.update(outcome="ticker", ticker=ticker)
         if qty:
             shares[ticker] = shares.get(ticker, 0.0) + qty
             if val:
@@ -267,7 +276,7 @@ def parse(data):
 
     shares = {t: round(q, 4) for t, q in shares.items() if q > 0}
     value_only = {t: v for t, v in values.items() if t not in shares and v > 0}
-    if not shares and not value_only and not estimated_funds:
+    if not shares and not value_only and not estimated_funds and not cash:
         raise ValueError("The AI model read the file but found no stock or fund positions in it.")
 
     notes = [str(n) for n in (reply.get("notes") or []) if isinstance(n, str) and n.strip()][:4]
@@ -296,6 +305,7 @@ def parse(data):
         "source": f"AI ({model})",
         "skipped": skipped,
         "estimated_funds": estimated_funds,
+        "rows": rows,
     }
 
 

@@ -4,7 +4,7 @@ from html import escape
 import pandas as pd
 import altair as alt
 import streamlit as st
-import brokerage_csv
+import csv_import
 import engine
 import funds
 import history
@@ -132,40 +132,26 @@ def holdings_df_to_dict(df):
     return {t: int(s) if s.is_integer() else round(s, 4) for t, s in holdings.items()}
 
 
-def read_brokerage_file(data, use_ai):
-    parsed, problem = None, None
-    try:
-        parsed = brokerage_csv.parse(data)
-    except ValueError as e:
-        problem = str(e)
-    if llm_csv.available() and (use_ai or parsed is None or parsed["skipped"]):
-        try:
-            with st.spinner("Reading your file with AI..."):
-                return llm_csv.parse(data), None
-        except ValueError as e:
-            problem = f"The AI reader didn't work: {e}" if parsed is None else f"The AI reader didn't work ({e}), so the standard reader was used."
-    return parsed, problem
-
-
 def add_estimated_funds(df, funds_list):
+    """Adds each fund as its stand-in. Returns (df, import records), one record per fund."""
     latest = cached_download(sorted({f["ticker"] for f in funds_list}), "1mo")
     df = df.copy()
-    added, missing = [], []
+    records = []
     for fund in funds_list:
         t = fund["ticker"]
         if t not in latest.columns or latest[t].dropna().empty:
-            missing.append(fund["label"])
+            records.append(csv_import.record(fund["label"], None, csv_import.REVIEW, f"No price for the suggested stand-in, {t}"))
             continue
         price = float(latest[t].dropna().iloc[-1])
         units = fund.get("units") or 0
         if fund.get("value"):
-            dollars, basis = fund["value"], "value from the file"
+            dollars, basis = fund["value"], "value from your file"
         elif units and fund.get("unit_price"):
-            dollars, basis = units * fund["unit_price"], f"{units:,.0f} units × about ${fund['unit_price']:,.2f}"
+            dollars, basis = units * fund["unit_price"], f"{units:,.0f} units × ${fund['unit_price']:,.2f}, a price the AI guessed — check it"
         else:
-            dollars, basis = units * price, f"{units:,.0f} units at {t}'s price"
+            dollars, basis = units * price, f"{units:,.0f} units at {t}'s price, a rough guess — check it"
         if dollars <= 0:
-            missing.append(fund["label"])
+            records.append(csv_import.record(fund["label"], None, csv_import.REVIEW, "No amount to estimate from"))
             continue
         shares = round(dollars / price, 2)
         match = df["Ticker"].astype(str).str.strip().str.upper() == t
@@ -173,24 +159,19 @@ def add_estimated_funds(df, funds_list):
             df.loc[match.idxmax(), "Shares"] = float(df.loc[match.idxmax(), "Shares"] or 0) + shares
         else:
             df = pd.concat([df, pd.DataFrame({"Ticker": [t], "Shares": [shares]})], ignore_index=True)
-        added.append(f"{fund['label']} ≈ ${dollars:,.0f} ({basis}), counted as {t}")
-    notes = []
-    if added:
-        notes.append("Estimated and added as a similar public fund (these have no ticker, or no price data on Yahoo Finance): " + "; ".join(added) + ". These are estimates — if your statement shows different values, change their shares in the table.")
-    if missing:
-        notes.append(f"Couldn't estimate {', '.join(missing)}, so they were left out.")
-    return df, notes
+        records.append(csv_import.record(fund["label"], t, csv_import.STAND_IN, f"About ${dollars:,.0f} ({basis})"))
+    return df, records
 
 
 def replace_unpriced(df, holdings, missing):
     keep = ~df_tickers(df).isin(missing)
     df = df[keep].reset_index(drop=True)
-    notes = []
+    notes, swapped = [], []
     if llm_csv.available():
         try:
             with st.spinner(f"Finding stand-ins for {', '.join(missing)}..."):
                 estimates = llm_csv.estimate_funds([{"label": t, "units": holdings[t]} for t in missing])
-            df, notes = add_estimated_funds(df, estimates)
+            df, swapped = add_estimated_funds(df, estimates)
         except ValueError as e:
             notes = [f"The AI couldn't suggest stand-ins ({e})."]
     holdings = holdings_df_to_dict(df)
@@ -200,7 +181,17 @@ def replace_unpriced(df, holdings, missing):
     if still:
         df = df[~df_tickers(df).isin(still)].reset_index(drop=True)
         holdings = holdings_df_to_dict(df)
-    left_out = sorted(set(still) | {t for t in missing if not any(t in n for n in notes)})
+    swapped = [r for r in swapped if r["ticker"] and r["ticker"] not in still]
+    # a holding typed by hand has no import record yet, so it gets one here
+    records = st.session_state.get("import_records") or []
+    known = {r["ticker"] for r in records if r["status"] != csv_import.STAND_IN}
+    records = records + [csv_import.record(t, t, csv_import.DIRECT) for t in missing if t not in known]
+    for t in missing:
+        records = csv_import.replace(records, t, [r for r in swapped if r["name"] == t])
+    st.session_state.import_records = records
+    if swapped:
+        notes.append("Yahoo Finance has no recent prices for some holdings, so a similar public fund was used: " + "; ".join(f"{r['name']} → {r['ticker']}, {r['detail'][0].lower()}{r['detail'][1:]}" for r in swapped) + ".")
+    left_out = sorted((set(still) | set(missing)) - {r["name"] for r in swapped})
     if left_out:
         notes.append(f"Left out {', '.join(left_out)}: Yahoo Finance has no recent price data for {'it' if len(left_out) == 1 else 'them'}.")
     return df, holdings, notes
@@ -318,19 +309,62 @@ def window_note(frame, tickers, shown, requested_start, bench=None):
 SCENARIO_STATS = [
     ("Real bets", "true_bets", lambda x: f"{x:.1f}", True),
     ("Typical yearly swing", "volatility", pct, False),
-    ("Worst drop", "max_drawdown", pct, True),
+    ("Worst drop", "max_drawdown", pct, False),
     ("Return per year", "annual_return", pct, True),
 ]
 
 
-def stat_chip(col, label, before, after, fmt, higher_is_better):
-    if fmt(after) == fmt(before):
-        verdict = "about the same"
-    elif (after > before) == higher_is_better:
-        verdict = ":green[better]"
-    else:
-        verdict = ":red[worse]"
-    col.markdown(f"**{label}**  \n{fmt(before)} → {fmt(after)}  \n{verdict}")
+def scenario_changes(before, after):
+    """Sorts a scenario's numbers into went up / went down / about the same, as rounded on the card.
+    Green means better and red means worse, since for swings and drops down is the good direction."""
+    groups = {"up": [], "down": [], "same": []}
+    for label, key, fmt, higher_is_better in SCENARIO_STATS:
+        old, new = before[key], after[key]
+        if key == "max_drawdown":  # stored as a negative; shown as a size so "up" means a bigger drop
+            old, new = abs(old), abs(new)
+        if fmt(new) == fmt(old):
+            groups["same"].append(f"**{label}**  \n{fmt(old)}" if new == old else f"**{label}**  \n{fmt(old)} → {fmt(new)}")
+            continue
+        color = "green" if (new > old) == higher_is_better else "red"
+        groups["up" if new > old else "down"].append(f"**{label}**  \n{fmt(old)} → :{color}[**{fmt(new)}**]")
+    return groups
+
+
+CHANGE_HEADINGS = [("up", "↑ Went up"), ("down", "↓ Went down"), ("same", "= About the same")]
+
+
+def show_changes(before, after):
+    groups = scenario_changes(before, after)
+    for col, (key, heading) in zip(st.columns(3), CHANGE_HEADINGS):
+        col.caption(heading)
+        for line in groups[key] or ["Nothing"]:
+            col.markdown(line)
+
+
+IMPORT_GROUPS = [
+    (csv_import.DIRECT, "Imported directly", "The ticker and amount came straight from your file."),
+    (csv_import.AI_TICKER, "Ticker matched by AI", "The regular reader couldn't place these rows, so AI suggested the ticker. Check them."),
+    (csv_import.STAND_IN, "Using a stand-in", "These have no public price, so a similar public fund is analyzed in their place."),
+    (csv_import.REVIEW, "Needs review", "These are not in your results. Add them to the table by hand if they matter."),
+]
+
+
+def show_import(records):
+    for status, heading, meaning in IMPORT_GROUPS:
+        group = [r for r in records if r["status"] == status]
+        if not group and status != csv_import.REVIEW:
+            continue
+        st.markdown(f"**{heading} ({len(group)})**")
+        if not group:
+            st.caption("Nothing — every row was placed.")
+            continue
+        st.caption(meaning)
+        table = {"In your file": [r["name"] for r in group]}
+        if status != csv_import.REVIEW:
+            table["Stand-in" if status == csv_import.STAND_IN else "Ticker"] = [r["ticker"] for r in group]
+        if status != csv_import.DIRECT:
+            table["Why" if status == csv_import.REVIEW else "Details"] = [r["detail"] for r in group]
+        st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch")
 
 
 def compare_chart(wide, kind, y_title, y_format, height, zero, colors=None):
@@ -459,36 +493,45 @@ with st.container(border=True):
         use_ai = False
         if llm_csv.available():
             ai_config = llm_csv.config()
-            use_ai = st.checkbox("Use AI to read this file", help="An open AI model reads the file. Good for 401(k), 529 and other unusual exports. It is also used automatically when the standard reader can't match every line.")
-            where = "runs on this computer" if llm_csv.is_local(ai_config) else f"file contents are sent to {llm_csv.host(ai_config)}"
+            use_ai = st.checkbox("Use AI to help with unclear rows", value=True, help="The standard reader goes first and what it recognizes is kept. AI only sees the rows it can't place, such as a 401(k) fund with no ticker, or the whole file if the layout can't be read at all.")
+            where = "runs on this computer" if llm_csv.is_local(ai_config) else f"unclear rows are sent to {llm_csv.host(ai_config)}"
             st.caption(f"AI model: {ai_config['model']} — {where}.")
         if uploaded is not None:
             file_key = f"{uploaded.name}:{uploaded.size}:{use_ai}"
             if st.session_state.get("csv_applied") != file_key:
-                parsed, problem = read_brokerage_file(uploaded.getvalue(), use_ai)
+                with st.spinner("Reading your file..."):
+                    parsed, problem = csv_import.read(uploaded.getvalue(), use_ai)
                 if parsed is None:
                     st.error(problem)
                 else:
                     shares = dict(parsed["shares"])
+                    records = parsed["records"]
                     if parsed["value_only"]:
                         latest = cached_download(list(parsed["value_only"]), "1mo")
                         for t, dollars in parsed["value_only"].items():
                             if t in latest.columns and not latest[t].dropna().empty:
-                                shares[t] = round(dollars / float(latest[t].dropna().iloc[-1]), 2)
+                                shares[t] = round(shares.get(t, 0) + dollars / float(latest[t].dropna().iloc[-1]), 2)
+                            else:
+                                records = csv_import.replace(records, t, [])
                     loaded_df = pd.DataFrame({"Ticker": list(shares), "Shares": list(shares.values())})
-                    fund_notes = []
                     if parsed.get("estimated_funds"):
-                        loaded_df, fund_notes = add_estimated_funds(loaded_df, parsed["estimated_funds"])
+                        loaded_df, fund_records = add_estimated_funds(loaded_df, parsed["estimated_funds"])
+                        records = records + fund_records
+                    st.session_state.import_records = records
                     st.session_state.holdings_df = loaded_df
                     if parsed["cash"] > 0:
                         st.session_state.cash = float(parsed["cash"])
                     st.session_state.csv_applied = file_key
-                    st.session_state.csv_notes = ([problem] if problem else []) + parsed["notes"] + fund_notes
+                    st.session_state.csv_notes = ([problem] if problem else []) + parsed["notes"]
                     st.rerun()
             if st.session_state.get("csv_notes") is not None:
                 st.success("Loaded your holdings from the file. Check them above, then tap Analyze.")
                 for note in st.session_state.csv_notes:
                     st.caption(note.replace("$", "\\$"))
+
+    if st.session_state.get("import_records"):
+        with st.expander("Where each row ended up", expanded=not analyzed):
+            show_import(st.session_state.import_records)
 
     if not analyzed:
         st.subheader("Step 2 — Analyze")
@@ -628,13 +671,15 @@ else:
     grade_daily = history.portfolio_daily(weights, returns_3y[tickers])
 
     with st.container(border=True):
-        g, v = st.columns([1, 5])
-        g.markdown(f"# {advice['grade']}")
-        g.caption("Grade")
-        v.markdown(f"#### {advice['verdict']}")
+        count = facts["holdings"]
+        g, v = st.columns([1, 4])
+        g.markdown(f"# {facts['true_bets']:.1f}")
+        g.caption("Estimated real bets")
+        v.markdown(f"### Your {count} holding{'' if count == 1 else 's'} act{'s' if count == 1 else ''} like about {facts['true_bets']:.1f} independent bets")
+        v.write(advice["verdict"])
         m1, m2, m3 = v.columns(3)
-        m1.metric("Holdings", facts["holdings"])
-        m2.metric("Real bets", f"{facts['true_bets']:.1f}")
+        m1.metric("Holdings", count)
+        m2.metric("Grade", advice["grade"])
         m3.metric("Biggest holding", f"{facts['biggest']} · {facts['biggest_pct']:.0f}%")
         v.caption("Grades run A to F. They average the six rings below: spread across companies, industries and countries, plus how steady, how consistent and how free of near-duplicates the mix has been.")
     grade_note = late_start_note(returns_3y, tickers, grade_daily, history.window_start(returns, GRADE_YEARS), "so the grade only covers that stretch")
@@ -642,6 +687,9 @@ else:
         st.caption(f"Based on prices from {history.date_range_text(grade_daily)}{grade_note}.")
     else:
         st.caption(f"Based on the last {GRADE_YEARS} years of prices ({history.date_range_text(grade_daily)}).")
+    stand_ins = csv_import.in_use(st.session_state.get("import_records") or [], tickers)
+    if stand_ins:
+        st.caption("Stand-ins used: " + "; ".join(f"{r['name']} → {r['ticker']}" for r in stand_ins) + ".")
     if st.session_state.get("fund_info"):
         st.caption("Looked inside your funds: " + "; ".join(funds.describe(t, e) for t, e in st.session_state.fund_info.items()) + ".")
     for note in sector_notes():
@@ -691,13 +739,12 @@ else:
             head.write(swap["why"])
             grade_col.caption("Grade")
             grade_col.markdown(f"## {swap['before']['grade']} → {swap['after']['grade']}")
-            for col, (label, key, fmt, higher_is_better) in zip(st.columns(4), SCENARIO_STATS):
-                stat_chip(col, label, swap["before"][key], swap["after"][key], fmt, higher_is_better)
+            show_changes(swap["before"], swap["after"])
     if not swaps and advice["grade"] in ("A", "B"):
         st.write("None of the tested swaps would have clearly raised the grade or real bets for this mix — that's a good sign.")
     elif not swaps:
         st.write("None of the tested swaps would have clearly raised the grade or real bets for this mix. The notes above explain what is holding the grade down.")
-    st.caption(f"Each scenario swaps part or all of one large holding for one of ten common diversifying funds, then re-grades the mix over the last {GRADE_YEARS} years; the ones that change the most are shown, topped up with smaller tweaks when fewer than three clearly raise the grade or real bets. Typical yearly swing = how much a normal year moves this mix up or down. Worst drop = the biggest fall from a high point before it recovered. A steadier mix usually earns a bit less per year — that trade-off is the point. Share counts use today's prices and are rounded.")
+    st.caption(f"Each scenario swaps part or all of one large holding for one of ten common diversifying funds, then re-grades the mix over the last {GRADE_YEARS} years; the ones that change the most are shown, topped up with smaller tweaks when fewer than three clearly raise the grade or real bets. Typical yearly swing = how much a normal year moves this mix up or down. Worst drop = the biggest fall from a high point before it recovered. A steadier mix usually earns a bit less per year — that trade-off is the point. Share counts use today's prices and are rounded. Green = better, red = worse.")
 
     st.divider()
     st.subheader("How it has grown")
