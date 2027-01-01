@@ -2,6 +2,8 @@
 
 A Streamlit app that grades how diversified a portfolio is and suggests what-if swaps.
 
+**[Why I built PortfolioScope](motivation.md)** · [Try the live app](https://portfolioanalyzersimple.streamlit.app/)
+
 ```
 pip install -r requirements.txt
 streamlit run portfolio_analyzer_simple.py
