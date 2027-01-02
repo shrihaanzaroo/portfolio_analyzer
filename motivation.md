@@ -16,7 +16,7 @@ Say a friend shows you this portfolio, with about the same amount of money in ea
 - **Apple**
 - **Microsoft**
 
-It looks careful. Here's what PortfolioScope says:
+It looks well diversified. Here's what PortfolioScope says:
 
 ![PortfolioScope result: 5 holdings act like about 1.4 independent bets](images/five-holdings.png)
 
@@ -24,7 +24,7 @@ It looks careful. Here's what PortfolioScope says:
 
 "Real bets" is my estimate of how many separate risks you're taking. It starts with how evenly your money is spread across companies, then shrinks when your holdings move together.
 
-These move together a lot. VOO and VTI rose and fell almost identically, because the same giant companies make up most of both. QQQ was close behind. Apple and Microsoft were less alike, but all three funds already own them. So I think this is mostly one bet on big US companies, with some extra tech on top.
+These move together a lot. VOO and VTI rose and fell almost identically, because many of the same large US companies carry a lot of weight in both. QQQ was close behind. Apple and Microsoft were less alike, but all three funds already own them. So I think this is mostly one bet on big US companies, with some extra tech on top.
 
 That doesn't make it a bad portfolio. It just isn't five different bets.
 
@@ -39,7 +39,7 @@ Symbol,Description,Quantity,Current Value
 
 There's no ticker, which happens with some retirement-plan funds. My reader depends on tickers, so an early version counted this fund as cash. Nothing crashed. The answer was just wrong.
 
-I couldn't write a rule for every fund name, but a large language model (LLM) can read "US bond index" and suggest a similar public fund. The regular reader still handles every row it understands, and the LLM only sees the rest. The app then shows each swap so you can check it:
+I couldn't write a rule for every fund name, but a large language model (LLM) can read "US bond index" and suggest a similar public fund. The regular reader still handles every row it understands, and the LLM normally sees only the rest. If the reader can't make sense of the file's layout at all, the whole file goes to the LLM instead. The app then shows each swap so you can check it:
 
 | In your file | Stand-in | Details |
 |---|---|---|
@@ -49,9 +49,16 @@ Anything it still can't place is listed under "Needs review" instead of disappea
 
 ## What I'm still curious about
 
-That 1.4 comes from only three years of prices. Would the same five holdings score the same in a stretch that includes the 2020 crash?
+That 1.4 comes from only three years of prices, so first I want to try other stretches of market history. If the estimate is similar across several periods, I'd have more confidence that 1.4 wasn't specific to those three years.
 
-If the number holds steady, you can trust it as a description of your portfolio. If it moves around, one number could make you feel safer than you are, especially if holdings act most alike when markets fall. That's what I want to test next.
+I also recently read an article about how trading firms use machine learning (ML). It made me wonder:
+
+- Can ML find connections between stocks that aren't obvious?
+- Can it detect when the market is becoming riskier?
+- Can I use ML to predict how risky a portfolio might be over the next month, instead of just looking at past data?
+- Would ML actually do a better job than the math I'm already using? Would it still work if market conditions changed?
+
+I'd like to experiment with some of these ideas, learn more about ML along the way, and see if I can use what I learn to improve PortfolioScope.
 
 If you try the app, tell me your number and whether it surprised you.
 
